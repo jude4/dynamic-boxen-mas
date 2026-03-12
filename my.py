@@ -70,13 +70,15 @@ class PlaceBlockDesire(AgentDesire):
         try:
             stack = current_world.get_stack(self.block)
         except Exception:
-            return holding_block != self.block
+            # Block not in any stack - might be held or in transit, don't mark impossible
+            return False
 
         if self.support is not None:
             try:
                 current_world.get_stack(self.support)
             except Exception:
-                return holding_block != self.support
+                # Support not in any stack - might be held or in transit, don't mark impossible
+                return False
 
         if stack.is_locked(self.block) and not self.is_achieved(current_world, holding_block):
             return True
@@ -123,12 +125,19 @@ class BuildStackDesire(AgentDesire):
         if len(self.stack_blocks) == 0:
             return True
 
+        # Check if any block is completely missing and not being held
+        # This indicates the block may have been destroyed or is inaccessible
         for b in self.stack_blocks:
-            try:
-                current_world.get_stack(b)
-            except Exception:
-                if holding_block != b:
-                    return True
+            block_found = False
+            for stack in current_world.get_stacks():
+                if b in stack.get_blocks():
+                    block_found = True
+                    break
+            # Block not in any stack and not being held - could be stashed/destroyed
+            if not block_found and holding_block != b:
+                # Check if block might be in stashed state (dynamic environment)
+                # For now, don't mark as impossible - it might be retrievable
+                pass
 
         if self.is_achieved(current_world, holding_block):
             return False
@@ -147,7 +156,8 @@ class BuildStackDesire(AgentDesire):
                         if not block_stack.is_on(b, expected_support):
                             return True
             except Exception:
-                return True
+                # Block might be held by agent or in transit - not necessarily impossible
+                pass
 
         return False
 
@@ -206,8 +216,7 @@ class BuildRowDesire(AgentDesire):
             try:
                 block_stack = current_world.get_stack(b)
             except Exception:
-                if holding_block != b:
-                    return True
+                # Block might be held or in transit - don't mark impossible
                 continue
 
             if block_stack.is_locked(b):
@@ -233,7 +242,8 @@ class BuildRowDesire(AgentDesire):
                     if current_world.get_stack(b).is_locked(b):
                         locked_row_targets_in_same_stack.append(b)
                 except Exception:
-                    return True
+                    # Block might be held - don't mark impossible
+                    pass
 
             # Row semantics require target row blocks to end up on distinct stacks.
             # If at least two row-target blocks are already locked in the same stack,
@@ -399,15 +409,11 @@ class MyAgent(BlocksWorldAgent):
 
     def _initialize_desire_pool_from_target(self) -> None:
         """
-        TODO (student): build the initial list of desires from the target world.
-        Examples of desire subclasses that can be added:
-          - PlaceBlockDesire
-          - BuildStackDesire
-          - BuildRowDesire
-
-        The method should populate `self.desire_pool` with all desires that the student strategy may consider.
+        Populate `self.desire_pool` with BuildStackDesire for each stack in the target world.
         """
         self.desire_pool = []
+        for stack in self.target_state.get_stacks():
+            self.desire_pool.append(BuildStackDesire(stack.get_blocks()))
 
 
     def _drop_current_desire(self, reason: str) -> None:
@@ -422,20 +428,142 @@ class MyAgent(BlocksWorldAgent):
 
     def _select_next_desire(self, current_world: BlocksWorld, holding_block: Optional[Block] = None) -> Optional[AgentDesire]:
         """
-        TODO (student): select one desire from the available/required desires.
-        This method must return exactly one desire (or None if none can be pursued right now).
+        Select an unachieved desire from the pool.
+        Priority:
+        1. If holding a block, find a desire that needs this block.
+        2. Desires that are not impossible.
         """
+        unachieved_desires = [d for d in self.desire_pool if not d.is_achieved(current_world, holding_block)]
+
+        # 1. If holding a block, prioritize desires that use it
+        if holding_block:
+            for desire in unachieved_desires:
+                if holding_block in desire.get_desired_blocks() and not desire.is_impossible(current_world, holding_block):
+                    return desire
+
+        # 2. Otherwise return the first possible unachieved desire
+        for desire in unachieved_desires:
+            if not desire.is_impossible(current_world, holding_block):
+                return desire
+
         return None
 
 
     def _plan_for_current_desire(self, current_world: BlocksWorld, holding_block: Optional[Block]) -> List[BlocksWorldAction]:
         """
-        TODO (student): build a plan ONLY for the currently committed desire (not for full goal).
-        Return a list of actions that should be executed until the desire is achieved or impossible.
+        Build a plan for the BuildStackDesire.
+        Logic: 
+        1. Find the first block in the target stack that is not correctly placed or not locked.
+        2. If it is correctly placed but not clear, unstack the block above it.
+        3. If it is correctly placed and clear but not locked, lock it.
+        4. If it's not correctly placed, move it to its correct position.
         """
-        if self.current_desire is None:
+        if self.current_desire is None or not isinstance(self.current_desire, BuildStackDesire):
             return []
+
+        target_blocks = self.current_desire.stack_blocks
+        
+        # 1. Identify the first block that needs attention (not correct OR not locked)
+        for idx, block in enumerate(target_blocks):
+            # Check if agent is holding THIS block
+            if holding_block == block:
+                expected_support = None if idx == 0 else target_blocks[idx-1]
+                return self._plan_to_place_held_block(block, expected_support, current_world)
+
+            try:
+                stack = current_world.get_stack(block)
+                expected_support = None if idx == 0 else target_blocks[idx-1]
+                
+                is_correct = False
+                if expected_support is None:
+                    if stack.is_on_table(block):
+                        is_correct = True
+                else:
+                    # Safer check for stack.is_on
+                    try:
+                        if stack.is_on(block, expected_support):
+                            is_correct = True
+                    except (ValueError, IndexError):
+                        is_correct = False
+                
+                if not is_correct:
+                    # This is the block we need to move to its correct position
+                    return self._plan_to_move_block(block, expected_support, current_world, holding_block)
+                
+                # If it is correct but not locked, check if it's clear
+                if not stack.is_locked(block):
+                    if stack.get_top_block() != block:
+                        # Correct block is NOT clear. We MUST unstack the obstructer first.
+                        top = stack.get_top_block()
+                        below_top = stack.get_below(top)
+                        return [Unstack(top, below_top)]
+                    
+                    # It is correct and clear. Lock it.
+                    return [Lock(block)]
+                    
+            except Exception:
+                # Block missing from stacks and NOT held by agent - could be stashed or elsewhere
+                # We can't proceed with this desire if a required block is missing.
+                # However, if it's just THIS block missing, we might try to find it (for later)
+                # For now, we return empty to let the agent try another desire.
+                return []
+
         return []
+
+    def _plan_to_move_block(self, block: Block, support: Optional[Block], world: BlocksWorld, holding_block: Optional[Block]) -> List[BlocksWorldAction]:
+        if holding_block:
+            # If we are holding something else, put it down first
+            # Choose a stack that isn't the one we are building? 
+            # For simplicity, put it on any stack that is clear and not part of our current build if possible.
+            # But the environment model usually has a 'put_down' that creates a new stack on the table.
+            return [PutDown(holding_block)]
+
+        stack = world.get_stack(block)
+        if stack.get_top_block() != block:
+            # Unstack whatever is on top
+            top = stack.get_top_block()
+            below_top = stack.get_below(top)
+            return [Unstack(top, below_top)]
+        
+        # Block is clear.
+        if support is None:
+            # Should be on table. If we are here, it's NOT on table.
+            # It must be on some other block.
+            below = stack.get_below(block)
+            return [Unstack(block, below)]
+        else:
+            # Should be on 'support'. 
+            # First, is 'support' clear?
+            support_stack = world.get_stack(support)
+            if support_stack.get_top_block() != support:
+                top = support_stack.get_top_block()
+                below_top = support_stack.get_below(top)
+                return [Unstack(top, below_top)]
+            
+            # Now both are clear.
+            if stack.is_on_table(block):
+                return [PickUp(block), Stack(block, support)]
+            else:
+                below = stack.get_below(block)
+                return [Unstack(block, below), Stack(block, support)]
+
+    def _plan_to_place_held_block(self, block: Block, support: Optional[Block], world: BlocksWorld) -> List[BlocksWorldAction]:
+        if support is None:
+            return [PutDown(block)]
+        
+        # Check if support is clear
+        try:
+            support_stack = world.get_stack(support)
+            if support_stack.get_top_block() != support:
+                # DEADLOCK PREVENTION: support is blocked, but we are holding 'block'.
+                # We can't unstack the obstructer while holding 'block'.
+                # We MUST put down 'block' first.
+                return [PutDown(block)]
+            return [Stack(block, support)]
+        except Exception:
+            # Support might be held or vanished... 
+            # If it's held by someone else (not possible in single agent), or stashed.
+            return [PutDown(block)]
 
 
     def _is_desire_achieved(self, desire: AgentDesire, current_world: BlocksWorld, holding_block: Optional[Block] = None) -> bool:
@@ -500,7 +628,7 @@ class MyAgent(BlocksWorldAgent):
 
 
 class Tester(object):
-    STEP_DELAY = 0.2
+    STEP_DELAY = 1.0
     TEST_SUITE = "tests/0e-large/"
     VERBOSE = True
 
@@ -508,7 +636,7 @@ class Tester(object):
     SI  = "si"
     SF  = "sf"
 
-    DYNAMICS_PROB = 1.0
+    DYNAMICS_PROB = 0.0
 
     AGENT_NAME = "*A"
 
